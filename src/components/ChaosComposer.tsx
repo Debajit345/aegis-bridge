@@ -9,7 +9,7 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
-import { DragEvent, useRef, useState } from "react";
+import { DragEvent, memo, useRef, useState } from "react";
 import { VoiceRecorder } from "./VoiceRecorder";
 
 export interface AttachedItem {
@@ -32,6 +32,7 @@ interface ChaosComposerProps {
   onAddFiles: (files: FileList | File[]) => void;
   onRemoveAttachment: (id: string) => void;
   onAudioCaptured: (file: File | null) => void;
+  onAppendTranscript: (transcript: string) => void;
   resetSignal?: number;
   model: string;
   onModelChange: (model: string) => void;
@@ -40,7 +41,7 @@ interface ChaosComposerProps {
   onSubmit: () => void;
 }
 
-export function ChaosComposer({
+export const ChaosComposer = memo(function ChaosComposer({
   messyText,
   onMessyTextChange,
   contextNotes,
@@ -54,6 +55,7 @@ export function ChaosComposer({
   onAddFiles,
   onRemoveAttachment,
   onAudioCaptured,
+  onAppendTranscript,
   resetSignal = 0,
   model,
   onModelChange,
@@ -98,13 +100,7 @@ export function ChaosComposer({
       <VoiceRecorder
         resetSignal={resetSignal}
         onAudioCaptured={onAudioCaptured}
-        onLiveTranscript={(transcript) => {
-          if (transcript) {
-            onMessyTextChange(
-              messyText ? `${messyText}\n[Voice note]: ${transcript}` : `[Voice note]: ${transcript}`
-            );
-          }
-        }}
+        onLiveTranscript={onAppendTranscript}
       />
 
       {/* Primary Unstructured Message */}
@@ -306,4 +302,4 @@ export function ChaosComposer({
       </div>
     </section>
   );
-}
+});

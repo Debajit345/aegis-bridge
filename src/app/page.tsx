@@ -1,21 +1,28 @@
 "use client";
 
-import {
-  AlertCircle,
-  KeyRound,
-  RotateCcw,
-  ShieldCheck,
-} from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { AlertCircle, KeyRound, RotateCcw, ShieldCheck } from "lucide-react";
+import dynamic from "next/dynamic";
+import { useState } from "react";
 import { ActionChecklist } from "@/components/ActionChecklist";
-import { ApiKeyModal } from "@/components/ApiKeyModal";
-import { AttachedItem, ChaosComposer } from "@/components/ChaosComposer";
+import { ChaosComposer } from "@/components/ChaosComposer";
 import { EvidenceDrawer } from "@/components/EvidenceDrawer";
-import { SystemBridgesPanel } from "@/components/SystemBridgesPanel";
 import { VerificationBanner } from "@/components/VerificationBanner";
-import { DEMO_SCENARIOS, DemoScenarioDefinition } from "@/lib/demo-scenarios";
-import { svgToPngFile } from "@/lib/media-utils";
-import { VerifiedBridgeResponse } from "@/lib/schemas";
+import { useTriageSession } from "@/hooks/useTriageSession";
+import { DEMO_SCENARIOS } from "@/lib/demo-scenarios";
+
+const SystemBridgesPanel = dynamic(
+  () => import("@/components/SystemBridgesPanel").then((m) => m.SystemBridgesPanel),
+  {
+    loading: () => (
+      <div className="h-56 animate-pulse rounded-3xl border border-stone-200 bg-white/70" />
+    ),
+  }
+);
+
+const ApiKeyModal = dynamic(
+  () => import("@/components/ApiKeyModal").then((m) => m.ApiKeyModal),
+  { ssr: false }
+);
 
 const SCENARIO_PLAIN_TITLES: Record<string, { title: string; tag: string }> = {
   "medical-stack-conflict": {
@@ -33,231 +40,12 @@ const SCENARIO_PLAIN_TITLES: Record<string, { title: string; tag: string }> = {
 };
 
 export default function HomePage() {
-  const [hasServerKey, setHasServerKey] = useState(false);
-  const [byokKey, setByokKey] = useState("");
   const [isKeyModalOpen, setIsKeyModalOpen] = useState(false);
-  const [model, setModel] = useState("gemini-3.5-flash-lite");
-
-  const [messyText, setMessyText] = useState("");
-  const [contextNotes, setContextNotes] = useState("");
-  const [locationHint, setLocationHint] = useState("");
-  const [coords, setCoords] = useState<{ latitude: number; longitude: number } | null>(null);
-  const [gpsLoading, setGpsLoading] = useState(false);
-
-  const [attachments, setAttachments] = useState<AttachedItem[]>([]);
-  const [audioFile, setAudioFile] = useState<File | null>(null);
-  const [resetSignal, setResetSignal] = useState(0);
-  const [activeScenarioId, setActiveScenarioId] = useState<string | null>(null);
-
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [stageLabel, setStageLabel] = useState("Reading your inputs...");
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  const [result, setResult] = useState<VerifiedBridgeResponse | null>(null);
-  const [confirmedActionIds, setConfirmedActionIds] = useState<string[]>([]);
-  const [conflictsAcknowledged, setConflictsAcknowledged] = useState(false);
-  const stageTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
-
-  useEffect(() => {
-    return () => {
-      stageTimersRef.current.forEach(clearTimeout);
-    };
-  }, []);
-
-  useEffect(() => {
-    fetch("/api/health")
-      .then((r) => r.json())
-      .then((data: { hasServerKey?: boolean; defaultModel?: string }) => {
-        if (typeof data.hasServerKey === "boolean") setHasServerKey(data.hasServerKey);
-        if (data.defaultModel) setModel(data.defaultModel);
-      })
-      .catch(() => {
-        // ignore health check errors
-      });
-  }, []);
-
-  const addFiles = useCallback((fileList: FileList | File[]) => {
-    const incoming = Array.from(fileList);
-    setAttachments((prev) => [
-      ...prev,
-      ...incoming.map((file) => ({
-        id: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        file,
-        previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined,
-      })),
-    ]);
-  }, []);
-
-  const removeAttachment = useCallback((id: string) => {
-    setAttachments((prev) => {
-      const target = prev.find((p) => p.id === id);
-      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
-      return prev.filter((p) => p.id !== id);
-    });
-  }, []);
-
-  const clearAll = useCallback(() => {
-    setAttachments((prev) => {
-      prev.forEach((a) => {
-        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
-      });
-      return [];
-    });
-    setAudioFile(null);
-    setResetSignal((n) => n + 1);
-    setMessyText("");
-    setContextNotes("");
-    setLocationHint("");
-    setCoords(null);
-    setActiveScenarioId(null);
-    setResult(null);
-    setErrorMsg(null);
-    setConfirmedActionIds([]);
-    setConflictsAcknowledged(false);
-  }, []);
-
-  const loadScenario = async (scenario: DemoScenarioDefinition) => {
-    clearAll();
-    setActiveScenarioId(scenario.id);
-    setMessyText(scenario.messyTextInput);
-    setContextNotes(scenario.contextNotes);
-    setLocationHint(scenario.defaultLocationQuery);
-    setCoords(scenario.defaultCoords);
-    const pngFile = await svgToPngFile(
-      scenario.syntheticDocumentSvg,
-      scenario.syntheticDocumentTitle
-    );
-    addFiles([pngFile]);
-  };
-
-  const fallbackLocate = async (reason?: string) => {
-    try {
-      const url = locationHint.trim()
-        ? `/api/locate?q=${encodeURIComponent(locationHint.trim())}`
-        : "/api/locate";
-      const res = await fetch(url);
-      const data = (await res.json()) as {
-        latitude?: number;
-        longitude?: number;
-        label?: string;
-        error?: string;
-      };
-      if (res.ok && data.latitude !== undefined && data.longitude !== undefined) {
-        setCoords({ latitude: data.latitude, longitude: data.longitude });
-        if (!locationHint.trim() && data.label) {
-          setLocationHint(data.label);
-        }
-        setErrorMsg(null);
-      } else {
-        setErrorMsg(
-          data.error ||
-            reason ||
-            "Could not detect your location automatically — type a city or landmark instead."
-        );
-      }
-    } catch {
-      setErrorMsg(
-        reason || "Could not detect your location automatically — type a city or landmark instead."
-      );
-    } finally {
-      setGpsLoading(false);
-    }
-  };
-
-  const requestGps = () => {
-    setErrorMsg(null);
-    setGpsLoading(true);
-    if (!navigator.geolocation) {
-      void fallbackLocate("Browser location is unavailable.");
-      return;
-    }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setCoords({
-          latitude: pos.coords.latitude,
-          longitude: pos.coords.longitude,
-        });
-        setGpsLoading(false);
-      },
-      (err) => {
-        void fallbackLocate(`Browser GPS unavailable (${err.message}).`);
-      },
-      { enableHighAccuracy: false, timeout: 4500 }
-    );
-  };
-
-  const handleSubmit = async () => {
-    setErrorMsg(null);
-    setIsSubmitting(true);
-    setStageLabel("1/3 Reading voice, photos & text...");
-    stageTimersRef.current.forEach(clearTimeout);
-    const t1 = setTimeout(
-      () => setStageLabel("2/3 Checking safety conflicts, weather & nearby help..."),
-      900
-    );
-    const t2 = setTimeout(
-      () => setStageLabel("3/3 Preparing your verified action plan..."),
-      1900
-    );
-    stageTimersRef.current = [t1, t2];
-
-    try {
-      const formData = new FormData();
-      formData.append("messyText", messyText);
-      formData.append("contextNotes", contextNotes);
-      formData.append("model", model);
-      if (activeScenarioId) formData.append("demoScenarioId", activeScenarioId);
-      if (locationHint.trim()) formData.append("locationHint", locationHint.trim());
-      if (coords) {
-        formData.append("latitude", String(coords.latitude));
-        formData.append("longitude", String(coords.longitude));
-      }
-      for (const att of attachments) {
-        formData.append("files", att.file);
-      }
-      if (audioFile) {
-        formData.append("files", audioFile);
-      }
-
-      const headers: Record<string, string> = {};
-      if (byokKey.trim()) {
-        headers["x-gemini-api-key"] = byokKey.trim();
-      }
-
-      const res = await fetch("/api/triage", {
-        method: "POST",
-        headers,
-        body: formData,
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        setErrorMsg(data.error || "Could not analyze your inputs. Please try again.");
-      } else {
-        setResult(data as VerifiedBridgeResponse);
-        setConfirmedActionIds([]);
-        setConflictsAcknowledged(false);
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Network error while analyzing.");
-    } finally {
-      clearTimeout(t1);
-      clearTimeout(t2);
-      setIsSubmitting(false);
-    }
-  };
-
-  const toggleConfirmAction = useCallback((id: string) => {
-    setConfirmedActionIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
-  }, []);
-
-  const liveReady = Boolean(byokKey.trim()) || hasServerKey;
+  const session = useTriageSession();
+  const liveReady = Boolean(session.byokKey.trim()) || session.hasServerKey;
 
   return (
     <div className="min-h-screen bg-[#fafaf9] text-stone-900">
-      {/* Minimal Header */}
       <header className="border-b border-stone-200/80 bg-[#fafaf9]/90 backdrop-blur-md no-print">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-4 sm:px-8">
           <div className="flex items-center gap-3">
@@ -280,7 +68,7 @@ export default function HomePage() {
             </button>
             <button
               type="button"
-              onClick={clearAll}
+              onClick={session.clearAll}
               className="inline-flex items-center gap-1.5 rounded-full border border-stone-300 bg-white px-3.5 py-1.5 text-xs font-medium text-stone-700 transition hover:border-stone-400 hover:text-stone-950"
             >
               <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -291,7 +79,6 @@ export default function HomePage() {
       </header>
 
       <main id="main-workspace" className="mx-auto max-w-6xl px-5 py-8 sm:px-8 sm:py-10">
-        {/* Editorial Hero — Clear Purpose in 3 Seconds */}
         <section className="mb-8 max-w-3xl no-print">
           <p className="font-mono text-[11px] uppercase tracking-widest text-stone-500">
             Universal Crisis &amp; Safety Bridge
@@ -304,23 +91,19 @@ export default function HomePage() {
           </p>
         </section>
 
-        {/* Minimal Real-World Example Switcher */}
         <section aria-labelledby="examples-heading" className="mb-8 no-print">
-          <p
-            id="examples-heading"
-            className="mb-2.5 text-xs font-medium text-stone-500"
-          >
+          <p id="examples-heading" className="mb-2.5 text-xs font-medium text-stone-500">
             Try a real-world example:
           </p>
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             {DEMO_SCENARIOS.map((sc) => {
-              const selected = activeScenarioId === sc.id;
+              const selected = session.activeScenarioId === sc.id;
               const meta = SCENARIO_PLAIN_TITLES[sc.id];
               return (
                 <button
                   key={sc.id}
                   type="button"
-                  onClick={() => loadScenario(sc)}
+                  onClick={() => void session.loadScenario(sc)}
                   className={`flex flex-col items-start rounded-2xl border p-4 text-left transition ${
                     selected
                       ? "border-stone-950 bg-white shadow-sm ring-1 ring-stone-950"
@@ -342,67 +125,67 @@ export default function HomePage() {
           </div>
         </section>
 
-        {errorMsg && (
+        {session.errorMsg && (
           <div
             role="alert"
             className="mb-6 flex items-start gap-2.5 rounded-2xl border border-red-200 bg-red-50 p-4 text-xs text-red-800 no-print"
           >
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
-            <span>{errorMsg}</span>
+            <span>{session.errorMsg}</span>
           </div>
         )}
 
-        {/* Main 2-Column Editorial Workspace */}
         <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
           <div className="lg:col-span-5">
             <ChaosComposer
-              messyText={messyText}
-              onMessyTextChange={setMessyText}
-              contextNotes={contextNotes}
-              onContextNotesChange={setContextNotes}
-              locationHint={locationHint}
-              onLocationHintChange={setLocationHint}
-              coords={coords}
-              onRequestGps={requestGps}
-              gpsLoading={gpsLoading}
-              attachments={attachments}
-              onAddFiles={addFiles}
-              onRemoveAttachment={removeAttachment}
-              onAudioCaptured={setAudioFile}
-              resetSignal={resetSignal}
-              model={model}
-              onModelChange={setModel}
-              isSubmitting={isSubmitting}
-              stageLabel={stageLabel}
-              onSubmit={handleSubmit}
+              messyText={session.messyText}
+              onMessyTextChange={session.setMessyText}
+              contextNotes={session.contextNotes}
+              onContextNotesChange={session.setContextNotes}
+              locationHint={session.locationHint}
+              onLocationHintChange={session.setLocationHint}
+              coords={session.coords}
+              onRequestGps={session.requestGps}
+              gpsLoading={session.gpsLoading}
+              attachments={session.attachments}
+              onAddFiles={session.addFiles}
+              onRemoveAttachment={session.removeAttachment}
+              onAudioCaptured={session.setAudioFile}
+              onAppendTranscript={session.appendTranscript}
+              resetSignal={session.resetSignal}
+              model={session.model}
+              onModelChange={session.setModel}
+              isSubmitting={session.isSubmitting}
+              stageLabel={session.stageLabel}
+              onSubmit={session.handleSubmit}
             />
           </div>
 
           <div className="flex flex-col gap-6 lg:col-span-7" aria-live="polite">
-            {result ? (
+            {session.result ? (
               <>
                 <VerificationBanner
-                  key={`banner-${result.requestId}`}
-                  result={result}
-                  conflictsAcknowledged={conflictsAcknowledged}
-                  onToggleAcknowledgeConflicts={setConflictsAcknowledged}
+                  key={`banner-${session.result.requestId}`}
+                  result={session.result}
+                  conflictsAcknowledged={session.conflictsAcknowledged}
+                  onToggleAcknowledgeConflicts={session.setConflictsAcknowledged}
                 />
                 <ActionChecklist
-                  key={`actions-${result.requestId}`}
-                  actions={result.verifiedActions}
-                  confirmedIds={confirmedActionIds}
-                  onToggleConfirm={toggleConfirmAction}
+                  key={`actions-${session.result.requestId}`}
+                  actions={session.result.verifiedActions}
+                  confirmedIds={session.confirmedActionIds}
+                  onToggleConfirm={session.toggleConfirmAction}
                 />
                 <SystemBridgesPanel
-                  key={`bridges-${result.requestId}`}
-                  result={result}
-                  confirmedActionIds={confirmedActionIds}
-                  conflictsAcknowledged={conflictsAcknowledged}
+                  key={`bridges-${session.result.requestId}`}
+                  result={session.result}
+                  confirmedActionIds={session.confirmedActionIds}
+                  conflictsAcknowledged={session.conflictsAcknowledged}
                 />
                 <EvidenceDrawer
-                  key={`evidence-${result.requestId}`}
-                  facts={result.verification.facts}
-                  warnings={result.grounding.warnings}
+                  key={`evidence-${session.result.requestId}`}
+                  facts={session.result.verification.facts}
+                  warnings={session.result.grounding.warnings}
                 />
               </>
             ) : (
@@ -453,13 +236,15 @@ export default function HomePage() {
         </div>
       </main>
 
-      <ApiKeyModal
-        isOpen={isKeyModalOpen}
-        currentKey={byokKey}
-        hasServerKey={hasServerKey}
-        onSave={setByokKey}
-        onClose={() => setIsKeyModalOpen(false)}
-      />
+      {isKeyModalOpen && (
+        <ApiKeyModal
+          isOpen={isKeyModalOpen}
+          currentKey={session.byokKey}
+          hasServerKey={session.hasServerKey}
+          onSave={session.setByokKey}
+          onClose={() => setIsKeyModalOpen(false)}
+        />
+      )}
     </div>
   );
 }

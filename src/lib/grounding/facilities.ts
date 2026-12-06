@@ -41,10 +41,7 @@ function mapOsmKind(amenity: string | undefined): NearbyFacility["kind"] {
   return "shelter";
 }
 
-function deduplicateAndSort(
-  items: NearbyFacility[],
-  limit = 8
-): NearbyFacility[] {
+function deduplicateAndSort(items: NearbyFacility[], limit = 8): NearbyFacility[] {
   const seen = new Set<string>();
   const unique: NearbyFacility[] = [];
   for (const item of items) {
@@ -74,7 +71,7 @@ export async function geocodeLocationQuery(
 
   const res = await fetchJsonWithTimeout<
     Array<{ lat: string; lon: string; display_name: string }>
-  >(url.toString(), { headers: { "User-Agent": USER_AGENT } }, 4000);
+  >(url.toString(), { headers: { "User-Agent": USER_AGENT } }, 3500);
 
   if (!res.ok || !res.data.length) return null;
 
@@ -93,7 +90,7 @@ async function queryOverpassFacilities(
   amenities: string[]
 ): Promise<NearbyFacility[]> {
   const regex = amenities.join("|");
-  const overpassQuery = `[out:json][timeout:3];nwr["amenity"~"^(${regex})$"](around:6000,${latitude},${longitude});out center 16;`;
+  const overpassQuery = `[out:json][timeout:2];nwr["amenity"~"^(${regex})$"](around:6000,${latitude},${longitude});out center 14;`;
 
   const res = await fetchJsonWithTimeout<{
     elements?: Array<{
@@ -115,7 +112,7 @@ async function queryOverpassFacilities(
       },
       body: `data=${encodeURIComponent(overpassQuery)}`,
     },
-    2600
+    2100
   );
 
   if (!res.ok) return [];
@@ -148,76 +145,61 @@ async function queryOverpassFacilities(
   return facilities;
 }
 
-async function queryNominatimBoundedFacilities(
+async function queryNominatimCategory(
   latitude: number,
   longitude: number,
-  domain: Domain
+  q: string,
+  defaultKind: NearbyFacility["kind"],
+  limit: number
 ): Promise<NearbyFacility[]> {
   const delta = 0.065;
   const viewbox = `${(longitude - delta).toFixed(4)},${(latitude + delta).toFixed(4)},${(
     longitude + delta
   ).toFixed(4)},${(latitude - delta).toFixed(4)}`;
 
-  const queries =
-    domain === "medical_triage"
-      ? [
-          { q: "hospital", kind: "hospital" as const },
-          { q: "pharmacy", kind: "pharmacy" as const },
-        ]
-      : [
-          { q: "hospital", kind: "hospital" as const },
-          { q: "fire station", kind: "fire_station" as const },
-          { q: "police", kind: "police" as const },
-        ];
+  const url = new URL("https://nominatim.openstreetmap.org/search");
+  url.searchParams.set("q", q);
+  url.searchParams.set("format", "json");
+  url.searchParams.set("limit", String(limit));
+  url.searchParams.set("viewbox", viewbox);
+  url.searchParams.set("bounded", "1");
 
-  const batches = await Promise.all(
-    queries.map(async ({ q, kind }) => {
-      const url = new URL("https://nominatim.openstreetmap.org/search");
-      url.searchParams.set("q", q);
-      url.searchParams.set("format", "json");
-      url.searchParams.set("limit", "6");
-      url.searchParams.set("viewbox", viewbox);
-      url.searchParams.set("bounded", "1");
+  const res = await fetchJsonWithTimeout<
+    Array<{
+      place_id: number;
+      lat: string;
+      lon: string;
+      name?: string;
+      display_name: string;
+      type?: string;
+    }>
+  >(url.toString(), { headers: { "User-Agent": USER_AGENT } }, 3200);
 
-      const res = await fetchJsonWithTimeout<
-        Array<{
-          place_id: number;
-          lat: string;
-          lon: string;
-          name?: string;
-          display_name: string;
-          type?: string;
-        }>
-      >(url.toString(), { headers: { "User-Agent": USER_AGENT } }, 3500);
+  if (!res.ok) return [];
 
-      if (!res.ok) return [];
-      return res.data.map((row) => {
-        const lat = Number(row.lat);
-        const lon = Number(row.lon);
-        const name = row.name?.trim() || row.display_name.split(",")[0].trim();
-        const addressSnippet = row.display_name
-          .split(",")
-          .slice(1, 4)
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .join(", ");
+  return res.data.map((row) => {
+    const lat = Number(row.lat);
+    const lon = Number(row.lon);
+    const name = row.name?.trim() || row.display_name.split(",")[0].trim();
+    const addressSnippet = row.display_name
+      .split(",")
+      .slice(1, 4)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(", ");
 
-        return {
-          id: `nom-${row.place_id}`,
-          name,
-          kind: row.type ? mapOsmKind(row.type) : kind,
-          latitude: lat,
-          longitude: lon,
-          distanceKm: Number(haversineKm(latitude, longitude, lat, lon).toFixed(2)),
-          address: addressSnippet || null,
-          phone: null,
-          mapsUrl: `https://www.google.com/maps/dir/?api=1&destination=${lat},${lon}`,
-        } satisfies NearbyFacility;
-      });
-    })
-  );
-
-  return batches.flat();
+    return {
+      id: `nom-${row.place_id}`,
+      name,
+      kind: row.type ? mapOsmKind(row.type) : defaultKind,
+      latitude: lat,
+      longitude: lon,
+      distanceKm: Number(haversineKm(latitude, longitude, lat, lon).toFixed(2)),
+      address: addressSnippet || null,
+      phone: null,
+      mapsUrl: `https://www.google.com/maps/dir/?api=1&destination=${lat},${lon}`,
+    };
+  });
 }
 
 export async function fetchNearbyFacilities(
@@ -236,17 +218,22 @@ export async function fetchNearbyFacilities(
       ? ["hospital", "clinic", "pharmacy"]
       : ["hospital", "fire_station", "police", "shelter", "community_centre"];
 
-  // Query Overpass and Nominatim concurrently so a slow Overpass mirror never adds sequential latency
-  const [overpassHits, nominatimHits] = await Promise.all([
+  // Run only 1 Overpass + 1 primary Nominatim request concurrently to halve outbound HTTP traffic
+  const [overpassHits, primaryHospitals] = await Promise.all([
     queryOverpassFacilities(latitude, longitude, amenities),
-    queryNominatimBoundedFacilities(latitude, longitude, domain),
+    queryNominatimCategory(latitude, longitude, "hospital", "hospital", 8),
   ]);
 
-  const facilities = deduplicateAndSort(
-    overpassHits.length > 0 ? [...overpassHits, ...nominatimHits] : nominatimHits,
-    8
-  );
+  let combined = [...overpassHits, ...primaryHospitals];
+  if (deduplicateAndSort(combined, 8).length < 4) {
+    const secondary =
+      domain === "medical_triage"
+        ? await queryNominatimCategory(latitude, longitude, "pharmacy", "pharmacy", 5)
+        : await queryNominatimCategory(latitude, longitude, "fire station", "fire_station", 5);
+    combined = [...combined, ...secondary];
+  }
 
+  const facilities = deduplicateAndSort(combined, 8);
   if (facilities.length > 0) {
     facilitiesCache.set(cacheKey, facilities);
   }

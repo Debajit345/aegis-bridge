@@ -4,13 +4,58 @@ import {
   VerificationSummary,
 } from "../schemas";
 
+export type FhirBundleEntry = {
+  resource: {
+    resourceType: string;
+    id: string;
+    [key: string]: unknown;
+  };
+};
+
+export type FhirBundle = {
+  resourceType: "Bundle";
+  id: string;
+  type: "document";
+  timestamp: string;
+  meta: {
+    profile: string[];
+    aegisVerificationStatus: string;
+    trustScore: number;
+  };
+  entry: FhirBundleEntry[];
+};
+
+export type CapDispatchPayload = {
+  protocol: string;
+  identifier: string;
+  sent: string;
+  status: string;
+  msgType: string;
+  scope: string;
+  info: {
+    category: string;
+    urgency: string;
+    severity: string;
+    certainty: string;
+    headline: string;
+    description: string;
+    hazards: string[];
+    blockedRoutes: string[];
+    criticalFlags: Array<{ severity: string; code: string; title: string }>;
+    area: {
+      areaDesc: string;
+      coordinates: string | null;
+    };
+  };
+};
+
 export function buildFhirBundle(
   requestId: string,
   extraction: TriageExtraction,
   verification: VerificationSummary
-): Record<string, unknown> {
+): FhirBundle {
   const timestamp = new Date().toISOString();
-  const entries: Array<Record<string, unknown>> = [
+  const entries: FhirBundleEntry[] = [
     {
       resource: {
         resourceType: "Patient",
@@ -122,7 +167,7 @@ export function buildCapDispatchPayload(
   extraction: TriageExtraction,
   verification: VerificationSummary,
   grounding: GroundingContext
-): Record<string, unknown> {
+): CapDispatchPayload {
   return {
     protocol: "CAP-1.2 / CAD-BRIDGE",
     identifier: `AEGIS-${requestId}`,
