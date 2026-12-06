@@ -153,7 +153,10 @@ export async function runGeminiExtraction(params: {
   locationHint: string | null;
   attachments: MultimodalAttachment[];
 }): Promise<TriageExtraction> {
-  const ai = new GoogleGenAI({ apiKey: params.apiKey });
+  const ai = new GoogleGenAI({
+    apiKey: params.apiKey,
+    httpOptions: { timeout: 20000 },
+  });
 
   const parts: Part[] = [];
 

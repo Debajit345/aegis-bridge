@@ -297,8 +297,8 @@ export function ChaosComposer({
               aria-label="Select Gemini model"
               className="rounded-lg border border-stone-200 bg-white px-2 py-1 text-[11px] font-medium text-stone-700 focus:border-stone-900 focus:outline-none"
             >
+              <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite (Fast)</option>
               <option value="gemini-3.5-flash">Gemini 3.5 Flash</option>
-              <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite</option>
               <option value="gemini-pro-latest">Gemini Pro</option>
             </select>
           </label>

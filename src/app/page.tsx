@@ -65,7 +65,7 @@ export default function HomePage() {
   const [hasServerKey, setHasServerKey] = useState(false);
   const [byokKey, setByokKey] = useState("");
   const [isKeyModalOpen, setIsKeyModalOpen] = useState(false);
-  const [model, setModel] = useState("gemini-3.5-flash");
+  const [model, setModel] = useState("gemini-3.5-flash-lite");
 
   const [messyText, setMessyText] = useState("");
   const [contextNotes, setContextNotes] = useState("");

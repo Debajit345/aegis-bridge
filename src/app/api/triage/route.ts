@@ -45,7 +45,7 @@ export async function POST(req: NextRequest) {
     const envKey = process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim();
     const apiKey = headerKey || envKey || "";
 
-    const defaultModel = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash";
+    const defaultModel = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
     const model = ALLOWED_MODELS.has(requestedModel) ? requestedModel : defaultModel;
 
     const uploadedFiles = formData.getAll("files").filter((f): f is File => f instanceof File);
