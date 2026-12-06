@@ -1,7 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { geocodeLocationQuery } from "@/lib/grounding/facilities";
+import { fetchJsonWithTimeout } from "@/lib/http";
 
 export const runtime = "nodejs";
+
+interface IpWhoResponse {
+  success?: boolean;
+  city?: string;
+  region?: string;
+  country?: string;
+  latitude?: number;
+  longitude?: number;
+  message?: string;
+}
 
 export async function GET(req: NextRequest) {
   const q = req.nextUrl.searchParams.get("q")?.trim();
@@ -18,7 +29,6 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  // Fallback: approximate IP geolocation (helpful on desktop Chromium where browser GPS lacks Google Location API)
   const forwardedFor = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
   const isLocalIp =
     !forwardedFor ||
@@ -31,52 +41,27 @@ export async function GET(req: NextRequest) {
     ? "https://ipwho.is/"
     : `https://ipwho.is/${encodeURIComponent(forwardedFor)}`;
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4500);
-    const res = await fetch(ipEndpoint, {
-      signal: controller.signal,
-      cache: "no-store",
-    });
-    clearTimeout(timer);
-
-    if (!res.ok) {
-      return NextResponse.json(
-        { error: "Location lookup service returned an error." },
-        { status: 502 }
-      );
-    }
-
-    const data = (await res.json()) as {
-      success?: boolean;
-      city?: string;
-      region?: string;
-      country?: string;
-      latitude?: number;
-      longitude?: number;
-      message?: string;
-    };
-
-    if (!data.success || data.latitude === undefined || data.longitude === undefined) {
-      return NextResponse.json(
-        { error: data.message || "Could not determine approximate location from IP." },
-        { status: 404 }
-      );
-    }
-
-    const label = [data.city, data.region, data.country].filter(Boolean).join(", ");
-    return NextResponse.json({
-      latitude: data.latitude,
-      longitude: data.longitude,
-      label: label || "Approximate IP Location",
-      source: "ip_approx",
-    });
-  } catch (err) {
+  const res = await fetchJsonWithTimeout<IpWhoResponse>(ipEndpoint, {}, 4000);
+  if (!res.ok) {
     return NextResponse.json(
-      {
-        error: `Location fallback failed: ${err instanceof Error ? err.message : "Network error"}`,
-      },
+      { error: `Location fallback unavailable (${res.error}).` },
       { status: 502 }
     );
   }
+
+  const data = res.data;
+  if (!data.success || data.latitude === undefined || data.longitude === undefined) {
+    return NextResponse.json(
+      { error: data.message || "Could not determine approximate location from IP." },
+      { status: 404 }
+    );
+  }
+
+  const label = [data.city, data.region, data.country].filter(Boolean).join(", ");
+  return NextResponse.json({
+    latitude: data.latitude,
+    longitude: data.longitude,
+    label: label || "Approximate IP Location",
+    source: "ip_approx",
+  });
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import { AlertTriangle, CheckCircle2 } from "lucide-react";
+import { memo } from "react";
 import {
   formatSourceLabel,
   TARGET_SYSTEM_LABELS,
@@ -14,7 +15,7 @@ interface ActionChecklistProps {
   onToggleConfirm: (id: string) => void;
 }
 
-export function ActionChecklist({
+export const ActionChecklist = memo(function ActionChecklist({
   actions,
   confirmedIds,
   onToggleConfirm,
@@ -124,4 +125,4 @@ export function ActionChecklist({
       </ol>
     </section>
   );
-}
+});

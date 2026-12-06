@@ -13,9 +13,11 @@ import { GroundingContext, TriageExtraction, VerifiedBridgeResponseSchema } from
 import { verifyTriageResult } from "@/lib/verify-engine";
 
 export const runtime = "nodejs";
+export const maxDuration = 30;
 
 const MAX_TEXT_LENGTH = 20000;
 const MAX_FILES_COUNT = 8;
+const MAX_FILE_BYTES = 12 * 1024 * 1024;
 
 const ALLOWED_MODELS = new Set([
   "gemini-3.5-flash",
@@ -28,6 +30,94 @@ function classifyMimeKind(mimeType: string): MultimodalAttachment["kind"] {
   if (mimeType.startsWith("audio/")) return "audio";
   if (mimeType.startsWith("image/")) return "image";
   return "document";
+}
+
+async function parseUploadedAttachments(
+  files: File[]
+): Promise<{ ok: true; attachments: MultimodalAttachment[] } | { ok: false; error: string }> {
+  if (files.length > MAX_FILES_COUNT) {
+    return { ok: false, error: `Maximum ${MAX_FILES_COUNT} attachments allowed per request.` };
+  }
+
+  const attachments: MultimodalAttachment[] = [];
+  for (const file of files) {
+    if (file.size === 0) continue;
+    if (file.size > MAX_FILE_BYTES) {
+      return { ok: false, error: `File "${file.name}" exceeds 12 MB limit.` };
+    }
+
+    const buffer = Buffer.from(await file.arrayBuffer());
+    const mimeType = file.type || "application/octet-stream";
+
+    // Pass text/SVG directly as text parts to avoid base64 payload inflation
+    if (mimeType === "image/svg+xml" || mimeType.startsWith("text/")) {
+      attachments.push({
+        name: file.name,
+        mimeType: "text/plain",
+        kind: "document",
+        textContent: buffer.toString("utf-8").slice(0, MAX_TEXT_LENGTH),
+      });
+    } else {
+      attachments.push({
+        name: file.name,
+        mimeType,
+        kind: classifyMimeKind(mimeType),
+        base64Data: buffer.toString("base64"),
+      });
+    }
+  }
+  return { ok: true, attachments };
+}
+
+async function resolveCoordinates(params: {
+  latRaw?: string;
+  lonRaw?: string;
+  locationQuery: string | null;
+  locationHint: string | null;
+  scenarioId: string | null;
+}): Promise<{
+  coordinates: GroundingContext["coordinates"];
+  resolvedLocationName: string | null;
+}> {
+  const parsedLat = params.latRaw ? Number(params.latRaw) : NaN;
+  const parsedLon = params.lonRaw ? Number(params.lonRaw) : NaN;
+  const baseName = params.locationHint || params.locationQuery;
+
+  if (Number.isFinite(parsedLat) && Number.isFinite(parsedLon)) {
+    return {
+      coordinates: { latitude: parsedLat, longitude: parsedLon, source: "browser_gps" },
+      resolvedLocationName: baseName,
+    };
+  }
+
+  const query = params.locationQuery || params.locationHint;
+  if (query) {
+    const geocoded = await geocodeLocationQuery(query);
+    if (geocoded) {
+      return {
+        coordinates: {
+          latitude: geocoded.latitude,
+          longitude: geocoded.longitude,
+          source: "nominatim_geocode",
+        },
+        resolvedLocationName: geocoded.displayName,
+      };
+    }
+  }
+
+  const scenario = getDemoScenarioById(params.scenarioId);
+  if (scenario) {
+    return {
+      coordinates: {
+        latitude: scenario.defaultCoords.latitude,
+        longitude: scenario.defaultCoords.longitude,
+        source: "nominatim_geocode",
+      },
+      resolvedLocationName: scenario.defaultLocationQuery,
+    };
+  }
+
+  return { coordinates: null, resolvedLocationName: baseName };
 }
 
 export async function POST(req: NextRequest) {
@@ -49,43 +139,11 @@ export async function POST(req: NextRequest) {
     const model = ALLOWED_MODELS.has(requestedModel) ? requestedModel : defaultModel;
 
     const uploadedFiles = formData.getAll("files").filter((f): f is File => f instanceof File);
-    if (uploadedFiles.length > MAX_FILES_COUNT) {
-      return NextResponse.json(
-        { error: `Maximum ${MAX_FILES_COUNT} attachments allowed per request.` },
-        { status: 400 }
-      );
+    const parsedFiles = await parseUploadedAttachments(uploadedFiles);
+    if (!parsedFiles.ok) {
+      return NextResponse.json({ error: parsedFiles.error }, { status: 400 });
     }
-    const attachments: MultimodalAttachment[] = [];
-
-    for (const file of uploadedFiles) {
-      if (file.size === 0) continue;
-      if (file.size > 12 * 1024 * 1024) {
-        return NextResponse.json(
-          { error: `File "${file.name}" exceeds 12 MB limit.` },
-          { status: 400 }
-        );
-      }
-      const buffer = Buffer.from(await file.arrayBuffer());
-      const mimeType = file.type || "application/octet-stream";
-
-      // Convert SVG synthetic docs or text files cleanly: Gemini inlineData prefers PNG/JPEG/PDF/audio
-      if (mimeType === "image/svg+xml" || mimeType.startsWith("text/")) {
-        const textContent = buffer.toString("utf-8");
-        attachments.push({
-          name: file.name,
-          mimeType: "text/plain",
-          base64Data: Buffer.from(textContent, "utf-8").toString("base64"),
-          kind: "document",
-        });
-      } else {
-        attachments.push({
-          name: file.name,
-          mimeType,
-          base64Data: buffer.toString("base64"),
-          kind: classifyMimeKind(mimeType),
-        });
-      }
-    }
+    const { attachments } = parsedFiles;
 
     if (!messyText.trim() && !contextNotes.trim() && attachments.length === 0 && !scenarioId) {
       return NextResponse.json(
@@ -111,14 +169,7 @@ export async function POST(req: NextRequest) {
         });
       } catch (geminiErr) {
         const scenario = getDemoScenarioById(scenarioId);
-        if (scenario) {
-          mode = "demo_fallback";
-          modelUsed = `${model} (fallback-after-error)`;
-          extraction = scenario.fallbackExtraction;
-          warnings.push(
-            `Gemini live call failed (${geminiErr instanceof Error ? geminiErr.message : "unknown error"}); fell back to verified scenario baseline.`
-          );
-        } else {
+        if (!scenario) {
           return NextResponse.json(
             {
               error: `Gemini extraction failed: ${
@@ -128,6 +179,12 @@ export async function POST(req: NextRequest) {
             { status: 502 }
           );
         }
+        mode = "demo_fallback";
+        modelUsed = `${model} (fallback-after-error)`;
+        extraction = scenario.fallbackExtraction;
+        warnings.push(
+          `Gemini live call failed (${geminiErr instanceof Error ? geminiErr.message : "unknown error"}); fell back to verified scenario baseline.`
+        );
       }
     } else {
       const scenario = getDemoScenarioById(scenarioId);
@@ -148,53 +205,21 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Resolve coordinates (Browser GPS -> Nominatim Geocode -> Demo default coords)
-    let coordinates: GroundingContext["coordinates"] = null;
-    const queryToGeocode = extraction.locationQuery || locationHint;
-    let resolvedLocationName: string | null = locationHint || extraction.locationQuery;
+    const { coordinates, resolvedLocationName } = await resolveCoordinates({
+      latRaw,
+      lonRaw,
+      locationQuery: extraction.locationQuery,
+      locationHint,
+      scenarioId,
+    });
 
-    const parsedLat = latRaw ? Number(latRaw) : NaN;
-    const parsedLon = lonRaw ? Number(lonRaw) : NaN;
-    if (Number.isFinite(parsedLat) && Number.isFinite(parsedLon)) {
-      coordinates = {
-        latitude: parsedLat,
-        longitude: parsedLon,
-        source: "browser_gps",
-      };
-    } else if (queryToGeocode) {
-      const geocoded = await geocodeLocationQuery(queryToGeocode);
-      if (geocoded) {
-        coordinates = {
-          latitude: geocoded.latitude,
-          longitude: geocoded.longitude,
-          source: "nominatim_geocode",
-        };
-        resolvedLocationName = geocoded.displayName;
-      } else {
-        const scenario = getDemoScenarioById(scenarioId);
-        if (scenario) {
-          coordinates = {
-            latitude: scenario.defaultCoords.latitude,
-            longitude: scenario.defaultCoords.longitude,
-            source: "nominatim_geocode",
-          };
-          resolvedLocationName = scenario.defaultLocationQuery;
-        }
-      }
-    }
-
-    // Live external grounding in parallel
     let weather = null;
     let facilities: GroundingContext["facilities"] = [];
 
     if (coordinates) {
       const [weatherRes, facilitiesRes] = await Promise.all([
         fetchLiveWeather(coordinates.latitude, coordinates.longitude),
-        fetchNearbyFacilities(
-          coordinates.latitude,
-          coordinates.longitude,
-          extraction.domain
-        ),
+        fetchNearbyFacilities(coordinates.latitude, coordinates.longitude, extraction.domain),
       ]);
       weather = weatherRes.weather;
       facilities = facilitiesRes.facilities;
@@ -226,20 +251,13 @@ export async function POST(req: NextRequest) {
       grounding,
       fhirBundle: buildFhirBundle(requestId, extraction, verification),
       qrPayload: buildCompactQrPayload(extraction, verification, grounding),
-      capDispatchPayload: buildCapDispatchPayload(
-        requestId,
-        extraction,
-        verification,
-        grounding
-      ),
+      capDispatchPayload: buildCapDispatchPayload(requestId, extraction, verification, grounding),
     });
 
     return NextResponse.json(payload);
   } catch (err) {
     return NextResponse.json(
-      {
-        error: `Unexpected triage error: ${err instanceof Error ? err.message : "Internal error"}`,
-      },
+      { error: `Unexpected triage error: ${err instanceof Error ? err.message : "Internal error"}` },
       { status: 500 }
     );
   }

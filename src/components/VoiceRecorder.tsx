@@ -1,7 +1,7 @@
 "use client";
 
 import { Mic, Square, Trash2, Volume2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 
 interface VoiceRecorderProps {
   resetSignal?: number;
@@ -31,7 +31,7 @@ interface SpeechRecognitionLike {
   stop: () => void;
 }
 
-export function VoiceRecorder({
+export const VoiceRecorder = memo(function VoiceRecorder({
   resetSignal = 0,
   onAudioCaptured,
   onLiveTranscript,
@@ -218,4 +218,4 @@ export function VoiceRecorder({
       )}
     </div>
   );
-}
+});

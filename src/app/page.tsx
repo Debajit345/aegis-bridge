@@ -6,7 +6,7 @@ import {
   RotateCcw,
   ShieldCheck,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ActionChecklist } from "@/components/ActionChecklist";
 import { ApiKeyModal } from "@/components/ApiKeyModal";
 import { AttachedItem, ChaosComposer } from "@/components/ChaosComposer";
@@ -14,6 +14,7 @@ import { EvidenceDrawer } from "@/components/EvidenceDrawer";
 import { SystemBridgesPanel } from "@/components/SystemBridgesPanel";
 import { VerificationBanner } from "@/components/VerificationBanner";
 import { DEMO_SCENARIOS, DemoScenarioDefinition } from "@/lib/demo-scenarios";
+import { svgToPngFile } from "@/lib/media-utils";
 import { VerifiedBridgeResponse } from "@/lib/schemas";
 
 const SCENARIO_PLAIN_TITLES: Record<string, { title: string; tag: string }> = {
@@ -30,36 +31,6 @@ const SCENARIO_PLAIN_TITLES: Record<string, { title: string; tag: string }> = {
     tag: "Trauma",
   },
 };
-
-async function svgToPngFile(svgText: string, filename: string): Promise<File> {
-  try {
-    const svgBlob = new Blob([svgText], { type: "image/svg+xml;charset=utf-8" });
-    const url = URL.createObjectURL(svgBlob);
-    const img = new Image();
-    await new Promise<void>((resolve, reject) => {
-      img.onload = () => resolve();
-      img.onerror = () => reject(new Error("SVG load failed"));
-      img.src = url;
-    });
-    const canvas = document.createElement("canvas");
-    canvas.width = 840;
-    canvas.height = 520;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("Canvas unsupported");
-    ctx.drawImage(img, 0, 0, 840, 520);
-    URL.revokeObjectURL(url);
-
-    const pngBlob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, "image/png")
-    );
-    if (!pngBlob) throw new Error("PNG encode failed");
-    return new File([pngBlob], filename, { type: "image/png" });
-  } catch {
-    return new File([svgText], filename.replace(/\.png$/i, ".svg"), {
-      type: "image/svg+xml",
-    });
-  }
-}
 
 export default function HomePage() {
   const [hasServerKey, setHasServerKey] = useState(false);
@@ -85,6 +56,13 @@ export default function HomePage() {
   const [result, setResult] = useState<VerifiedBridgeResponse | null>(null);
   const [confirmedActionIds, setConfirmedActionIds] = useState<string[]>([]);
   const [conflictsAcknowledged, setConflictsAcknowledged] = useState(false);
+  const stageTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+
+  useEffect(() => {
+    return () => {
+      stageTimersRef.current.forEach(clearTimeout);
+    };
+  }, []);
 
   useEffect(() => {
     fetch("/api/health")
@@ -98,7 +76,7 @@ export default function HomePage() {
       });
   }, []);
 
-  const addFiles = (fileList: FileList | File[]) => {
+  const addFiles = useCallback((fileList: FileList | File[]) => {
     const incoming = Array.from(fileList);
     setAttachments((prev) => [
       ...prev,
@@ -108,21 +86,23 @@ export default function HomePage() {
         previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined,
       })),
     ]);
-  };
+  }, []);
 
-  const removeAttachment = (id: string) => {
+  const removeAttachment = useCallback((id: string) => {
     setAttachments((prev) => {
       const target = prev.find((p) => p.id === id);
       if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
       return prev.filter((p) => p.id !== id);
     });
-  };
+  }, []);
 
-  const clearAll = () => {
-    attachments.forEach((a) => {
-      if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+  const clearAll = useCallback(() => {
+    setAttachments((prev) => {
+      prev.forEach((a) => {
+        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      });
+      return [];
     });
-    setAttachments([]);
     setAudioFile(null);
     setResetSignal((n) => n + 1);
     setMessyText("");
@@ -134,7 +114,7 @@ export default function HomePage() {
     setErrorMsg(null);
     setConfirmedActionIds([]);
     setConflictsAcknowledged(false);
-  };
+  }, []);
 
   const loadScenario = async (scenario: DemoScenarioDefinition) => {
     clearAll();
@@ -210,6 +190,7 @@ export default function HomePage() {
     setErrorMsg(null);
     setIsSubmitting(true);
     setStageLabel("1/3 Reading voice, photos & text...");
+    stageTimersRef.current.forEach(clearTimeout);
     const t1 = setTimeout(
       () => setStageLabel("2/3 Checking safety conflicts, weather & nearby help..."),
       900
@@ -218,6 +199,7 @@ export default function HomePage() {
       () => setStageLabel("3/3 Preparing your verified action plan..."),
       1900
     );
+    stageTimersRef.current = [t1, t2];
 
     try {
       const formData = new FormData();
@@ -265,11 +247,11 @@ export default function HomePage() {
     }
   };
 
-  const toggleConfirmAction = (id: string) => {
+  const toggleConfirmAction = useCallback((id: string) => {
     setConfirmedActionIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
-  };
+  }, []);
 
   const liveReady = Boolean(byokKey.trim()) || hasServerKey;
 

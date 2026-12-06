@@ -108,27 +108,6 @@ function matchesAnyTerm(haystack: string, terms: string[]): boolean {
   return terms.some((term) => normalized.includes(term));
 }
 
-function findMatchingFactIds(extraction: TriageExtraction, terms: string[]): string[] {
-  return extraction.extractedFacts
-    .filter((fact) => matchesAnyTerm(fact.claim, terms))
-    .map((fact) => fact.id);
-}
-
-function collectSourcesForMed(extraction: TriageExtraction, terms: string[]): string[] {
-  const sources = new Set<string>();
-  for (const med of extraction.medical.medications) {
-    if (matchesAnyTerm(med.name, terms)) {
-      sources.add(med.sourceRef);
-    }
-  }
-  for (const fact of extraction.extractedFacts) {
-    if (matchesAnyTerm(fact.claim, terms)) {
-      sources.add(fact.sourceRef);
-    }
-  }
-  return Array.from(sources);
-}
-
 function sourceRefsMatch(a: string, b: string): boolean {
   const na = normalizeTerm(a);
   const nb = normalizeTerm(b);
@@ -136,130 +115,138 @@ function sourceRefsMatch(a: string, b: string): boolean {
   return na === nb || na.endsWith(`:${nb}`) || nb.endsWith(`:${na}`);
 }
 
-export function verifyTriageResult(
-  extraction: TriageExtraction,
-  grounding: GroundingContext
-): {
-  verification: VerificationSummary;
-  verifiedActions: VerifiedAction[];
-} {
-  const alerts: VerificationAlert[] = [];
-  const conflictFactIds = new Set<string>();
+function findMatchingFactIds(extraction: TriageExtraction, terms: string[]): string[] {
+  return extraction.extractedFacts
+    .filter((fact) => matchesAnyTerm(fact.claim, terms))
+    .map((fact) => fact.id);
+}
 
-  // 1. Deterministic Allergy Cross-Reactivity Check
+function collectSourcesForTerms(extraction: TriageExtraction, terms: string[]): string[] {
+  const sources = new Set<string>();
+  for (const med of extraction.medical.medications) {
+    if (matchesAnyTerm(med.name, terms)) sources.add(med.sourceRef);
+  }
+  for (const fact of extraction.extractedFacts) {
+    if (matchesAnyTerm(fact.claim, terms)) sources.add(fact.sourceRef);
+  }
+  return Array.from(sources);
+}
+
+function detectAllergyConflicts(
+  extraction: TriageExtraction,
+  conflictFactIds: Set<string>
+): VerificationAlert[] {
+  const alerts: VerificationAlert[] = [];
   const allergyText = extraction.medical.allergies.join(" | ");
   const medNames = extraction.medical.medications.map((m) => m.name);
 
   for (const rule of ALLERGY_CROSS_REACTIVITY_RULES) {
-    const hasAllergy = matchesAnyTerm(allergyText, rule.allergyTerms);
+    if (!matchesAnyTerm(allergyText, rule.allergyTerms)) continue;
     const matchingMeds = medNames.filter((name) =>
       matchesAnyTerm(name, rule.conflictingDrugTerms)
     );
+    if (!matchingMeds.length) continue;
 
-    if (hasAllergy && matchingMeds.length > 0) {
-      const relatedFactIds = findMatchingFactIds(extraction, [
-        ...rule.allergyTerms,
-        ...rule.conflictingDrugTerms,
-      ]);
-      relatedFactIds.forEach((id) => conflictFactIds.add(id));
+    const terms = [...rule.allergyTerms, ...rule.conflictingDrugTerms];
+    const relatedFactIds = findMatchingFactIds(extraction, terms);
+    relatedFactIds.forEach((id) => conflictFactIds.add(id));
 
-      alerts.push({
-        id: `alert-${rule.id.toLowerCase()}`,
-        severity: "CRITICAL",
-        code: rule.id,
-        title: rule.title,
-        description: `${rule.description} Matched entries: ${matchingMeds.join(", ")}.`,
-        relatedFactIds,
-        relatedSources: collectSourcesForMed(extraction, [
-          ...rule.allergyTerms,
-          ...rule.conflictingDrugTerms,
-        ]),
-        requiresHumanConfirm: true,
-      });
-    }
-  }
-
-  // 2. Deterministic Drug-Drug Interaction Check
-  for (const rule of DRUG_INTERACTION_RULES) {
-    const hitsA = medNames.filter((name) => matchesAnyTerm(name, rule.groupA));
-    const hitsB = medNames.filter((name) => matchesAnyTerm(name, rule.groupB));
-    if (hitsA.length > 0 && hitsB.length > 0) {
-      const relatedFactIds = findMatchingFactIds(extraction, [
-        ...rule.groupA,
-        ...rule.groupB,
-      ]);
-      relatedFactIds.forEach((id) => conflictFactIds.add(id));
-
-      alerts.push({
-        id: `alert-${rule.id.toLowerCase()}`,
-        severity: rule.severity,
-        code: rule.id,
-        title: rule.title,
-        description: `${rule.description} Detected pair: ${hitsA.join(", ")} + ${hitsB.join(", ")}.`,
-        relatedFactIds,
-        relatedSources: collectSourcesForMed(extraction, [...rule.groupA, ...rule.groupB]),
-        requiresHumanConfirm: true,
-      });
-    }
-  }
-
-  // 3. Duplicate Medication / Conflicting Dosage Check across messy documents
-  const medsByBaseName = new Map<string, typeof extraction.medical.medications>();
-  for (const med of extraction.medical.medications) {
-    const baseKey = normalizeTerm(med.name).split(/\s+/)[0] || normalizeTerm(med.name);
-    const existing = medsByBaseName.get(baseKey) ?? [];
-    existing.push(med);
-    medsByBaseName.set(baseKey, existing);
-  }
-
-  for (const [baseKey, entries] of medsByBaseName.entries()) {
-    if (entries.length > 1) {
-      const distinctDosages = new Set(
-        entries.map((e) => normalizeTerm(e.dosage ?? "unspecified"))
-      );
-      const relatedFactIds = findMatchingFactIds(extraction, [baseKey]);
-      relatedFactIds.forEach((id) => conflictFactIds.add(id));
-
-      alerts.push({
-        id: `alert-duplicate-${baseKey}`,
-        severity: distinctDosages.size > 1 ? "CRITICAL" : "WARNING",
-        code: "DUPLICATE_OR_CONFLICTING_DOSAGE",
-        title:
-          distinctDosages.size > 1
-            ? `DOSAGE MISMATCH: Multiple conflicting entries for "${baseKey}"`
-            : `DUPLICATE THERAPY WARNING: "${baseKey}" appears across multiple sources`,
-        description: entries
-          .map(
-            (e) =>
-              `${e.name} (${e.dosage ?? "unspecified dosage"}, ${e.frequency ?? "unspecified freq"}) from ${e.sourceRef}`
-          )
-          .join(" vs. "),
-        relatedFactIds,
-        relatedSources: Array.from(new Set(entries.map((e) => e.sourceRef))),
-        requiresHumanConfirm: true,
-      });
-    }
-  }
-
-  // 4. Live Weather / Environmental Grounding Verification
-  if (grounding.weather && grounding.weather.severeWeatherFlags.length > 0) {
     alerts.push({
-      id: "alert-live-weather-grounding",
-      severity:
-        grounding.weather.precipitationMm >= 10 || (grounding.weather.windGustKmh ?? 0) >= 60
-          ? "CRITICAL"
-          : "WARNING",
-      code: "LIVE_WEATHER_HAZARD_GROUNDED",
-      title: `Live Weather Grounding Alert (${grounding.weather.conditionLabel})`,
-      description: `Open-Meteo live telemetry confirms: ${grounding.weather.severeWeatherFlags.join("; ")}.`,
-      relatedFactIds: findMatchingFactIds(extraction, ["flood", "rain", "storm", "water", "wind"]),
-      relatedSources: ["api:open-meteo-live"],
-      requiresHumanConfirm: false,
+      id: `alert-${rule.id.toLowerCase()}`,
+      severity: "CRITICAL",
+      code: rule.id,
+      title: rule.title,
+      description: `${rule.description} Matched entries: ${matchingMeds.join(", ")}.`,
+      relatedFactIds,
+      relatedSources: collectSourcesForTerms(extraction, terms),
+      requiresHumanConfirm: true,
     });
   }
 
-  // 5. Evaluate every extracted fact for confidence and ambiguity
-  const verifiedFacts: VerifiedFact[] = extraction.extractedFacts.map((fact) => {
+  return alerts;
+}
+
+function detectDrugInteractions(
+  extraction: TriageExtraction,
+  conflictFactIds: Set<string>
+): VerificationAlert[] {
+  const alerts: VerificationAlert[] = [];
+  const medNames = extraction.medical.medications.map((m) => m.name);
+
+  for (const rule of DRUG_INTERACTION_RULES) {
+    const hitsA = medNames.filter((name) => matchesAnyTerm(name, rule.groupA));
+    const hitsB = medNames.filter((name) => matchesAnyTerm(name, rule.groupB));
+    if (!hitsA.length || !hitsB.length) continue;
+
+    const terms = [...rule.groupA, ...rule.groupB];
+    const relatedFactIds = findMatchingFactIds(extraction, terms);
+    relatedFactIds.forEach((id) => conflictFactIds.add(id));
+
+    alerts.push({
+      id: `alert-${rule.id.toLowerCase()}`,
+      severity: rule.severity,
+      code: rule.id,
+      title: rule.title,
+      description: `${rule.description} Detected pair: ${hitsA.join(", ")} + ${hitsB.join(", ")}.`,
+      relatedFactIds,
+      relatedSources: collectSourcesForTerms(extraction, terms),
+      requiresHumanConfirm: true,
+    });
+  }
+
+  return alerts;
+}
+
+function detectDuplicateMedications(
+  extraction: TriageExtraction,
+  conflictFactIds: Set<string>
+): VerificationAlert[] {
+  const alerts: VerificationAlert[] = [];
+  const medsByBaseName = new Map<string, typeof extraction.medical.medications>();
+
+  for (const med of extraction.medical.medications) {
+    const baseKey = normalizeTerm(med.name).split(/\s+/)[0] || normalizeTerm(med.name);
+    const group = medsByBaseName.get(baseKey) ?? [];
+    group.push(med);
+    medsByBaseName.set(baseKey, group);
+  }
+
+  for (const [baseKey, entries] of medsByBaseName.entries()) {
+    if (entries.length <= 1) continue;
+    const distinctDosages = new Set(
+      entries.map((e) => normalizeTerm(e.dosage ?? "unspecified"))
+    );
+    const relatedFactIds = findMatchingFactIds(extraction, [baseKey]);
+    relatedFactIds.forEach((id) => conflictFactIds.add(id));
+
+    alerts.push({
+      id: `alert-duplicate-${baseKey}`,
+      severity: distinctDosages.size > 1 ? "CRITICAL" : "WARNING",
+      code: "DUPLICATE_OR_CONFLICTING_DOSAGE",
+      title:
+        distinctDosages.size > 1
+          ? `DOSAGE MISMATCH: Multiple conflicting entries for "${baseKey}"`
+          : `DUPLICATE THERAPY WARNING: "${baseKey}" appears across multiple sources`,
+      description: entries
+        .map(
+          (e) =>
+            `${e.name} (${e.dosage ?? "unspecified dosage"}, ${e.frequency ?? "unspecified freq"}) from ${e.sourceRef}`
+        )
+        .join(" vs. "),
+      relatedFactIds,
+      relatedSources: Array.from(new Set(entries.map((e) => e.sourceRef))),
+      requiresHumanConfirm: true,
+    });
+  }
+
+  return alerts;
+}
+
+function evaluateFacts(
+  extraction: TriageExtraction,
+  conflictFactIds: Set<string>
+): VerifiedFact[] {
+  return extraction.extractedFacts.map((fact) => {
     if (conflictFactIds.has(fact.id)) {
       return {
         ...fact,
@@ -282,28 +269,14 @@ export function verifyTriageResult(
       verificationNote: `Grounded directly in ${fact.sourceRef}.`,
     };
   });
+}
 
-  const lowConfidenceFacts = verifiedFacts.filter(
-    (f) => f.verificationStatus === "NEEDS_HUMAN_CONFIRM"
-  );
-  if (lowConfidenceFacts.length > 0) {
-    alerts.push({
-      id: "alert-ambiguous-inputs",
-      severity: "WARNING",
-      code: "LOW_CONFIDENCE_REQUIRES_CONFIRM",
-      title: `${lowConfidenceFacts.length} Ambiguous or Low-Confidence Item(s) Flagged`,
-      description: lowConfidenceFacts
-        .map((f) => `"${f.claim}" (${f.verificationNote ?? "needs check"})`)
-        .join(" | "),
-      relatedFactIds: lowConfidenceFacts.map((f) => f.id),
-      relatedSources: Array.from(new Set(lowConfidenceFacts.map((f) => f.sourceRef))),
-      requiresHumanConfirm: true,
-    });
-  }
-
-  // 6. Propagate verification status onto proposed actions
-  const hasCriticalConflict = alerts.some((a) => a.severity === "CRITICAL");
-  const verifiedActions: VerifiedAction[] = [...extraction.proposedActions]
+function annotateActions(
+  extraction: TriageExtraction,
+  verifiedFacts: VerifiedFact[],
+  alerts: VerificationAlert[]
+): VerifiedAction[] {
+  return [...extraction.proposedActions]
     .sort((a, b) => a.priority - b.priority)
     .map((action) => {
       const actionFacts = verifiedFacts.filter((f) =>
@@ -335,7 +308,75 @@ export function verifyTriageResult(
         conflictNotes: actionAlerts.map((a) => a.title),
       };
     });
+}
 
+function computeTrustScore(
+  verifiedFactsCount: number,
+  totalFactsCount: number,
+  lowConfidenceCount: number,
+  grounding: GroundingContext
+): number {
+  const safeTotal = Math.max(totalFactsCount, 1);
+  const rawScore = Math.round(
+    (verifiedFactsCount / safeTotal) * 70 +
+      (grounding.coordinates ? 15 : 5) +
+      (grounding.weather || grounding.facilities.length > 0 ? 15 : 5) -
+      lowConfidenceCount * 6
+  );
+  return Math.max(25, Math.min(99, rawScore));
+}
+
+export function verifyTriageResult(
+  extraction: TriageExtraction,
+  grounding: GroundingContext
+): {
+  verification: VerificationSummary;
+  verifiedActions: VerifiedAction[];
+} {
+  const conflictFactIds = new Set<string>();
+  const alerts: VerificationAlert[] = [
+    ...detectAllergyConflicts(extraction, conflictFactIds),
+    ...detectDrugInteractions(extraction, conflictFactIds),
+    ...detectDuplicateMedications(extraction, conflictFactIds),
+  ];
+
+  if (grounding.weather && grounding.weather.severeWeatherFlags.length > 0) {
+    alerts.push({
+      id: "alert-live-weather-grounding",
+      severity:
+        grounding.weather.precipitationMm >= 10 || (grounding.weather.windGustKmh ?? 0) >= 60
+          ? "CRITICAL"
+          : "WARNING",
+      code: "LIVE_WEATHER_HAZARD_GROUNDED",
+      title: `Live Weather Grounding Alert (${grounding.weather.conditionLabel})`,
+      description: `Open-Meteo live telemetry confirms: ${grounding.weather.severeWeatherFlags.join("; ")}.`,
+      relatedFactIds: findMatchingFactIds(extraction, ["flood", "rain", "storm", "water", "wind"]),
+      relatedSources: ["api:open-meteo-live"],
+      requiresHumanConfirm: false,
+    });
+  }
+
+  const verifiedFacts = evaluateFacts(extraction, conflictFactIds);
+  const lowConfidenceFacts = verifiedFacts.filter(
+    (f) => f.verificationStatus === "NEEDS_HUMAN_CONFIRM"
+  );
+
+  if (lowConfidenceFacts.length > 0) {
+    alerts.push({
+      id: "alert-ambiguous-inputs",
+      severity: "WARNING",
+      code: "LOW_CONFIDENCE_REQUIRES_CONFIRM",
+      title: `${lowConfidenceFacts.length} Ambiguous or Low-Confidence Item(s) Flagged`,
+      description: lowConfidenceFacts
+        .map((f) => `"${f.claim}" (${f.verificationNote ?? "needs check"})`)
+        .join(" | "),
+      relatedFactIds: lowConfidenceFacts.map((f) => f.id),
+      relatedSources: Array.from(new Set(lowConfidenceFacts.map((f) => f.sourceRef))),
+      requiresHumanConfirm: true,
+    });
+  }
+
+  const verifiedActions = annotateActions(extraction, verifiedFacts, alerts);
   const verifiedFactsCount = verifiedFacts.filter(
     (f) => f.verificationStatus === "VERIFIED_GROUNDED"
   ).length;
@@ -343,6 +384,7 @@ export function verifyTriageResult(
     (a) => a.code !== "LOW_CONFIDENCE_REQUIRES_CONFIRM" && a.code !== "LIVE_WEATHER_HAZARD_GROUNDED"
   ).length;
   const humanConfirmCount = verifiedActions.filter((a) => a.requiresHumanConfirm).length;
+  const hasCriticalConflict = alerts.some((a) => a.severity === "CRITICAL");
 
   const overallStatus: VerificationStatus = hasCriticalConflict
     ? "CONFLICT_FLAGGED"
@@ -350,20 +392,15 @@ export function verifyTriageResult(
       ? "NEEDS_HUMAN_CONFIRM"
       : "VERIFIED_GROUNDED";
 
-  // Deterministic trust score reflecting input grounding clarity (not danger level)
-  const totalFacts = Math.max(verifiedFacts.length, 1);
-  const rawScore = Math.round(
-    (verifiedFactsCount / totalFacts) * 70 +
-      (grounding.coordinates ? 15 : 5) +
-      (grounding.weather || grounding.facilities.length > 0 ? 15 : 5) -
-      lowConfidenceFacts.length * 6
-  );
-  const trustScore = Math.max(25, Math.min(99, rawScore));
-
   return {
     verification: {
       overallStatus,
-      trustScore,
+      trustScore: computeTrustScore(
+        verifiedFactsCount,
+        verifiedFacts.length,
+        lowConfidenceFacts.length,
+        grounding
+      ),
       verifiedFactsCount,
       conflictsCount,
       humanConfirmCount,

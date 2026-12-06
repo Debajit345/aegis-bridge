@@ -1,6 +1,7 @@
 "use client";
 
 import { AlertTriangle, CheckCircle2, Info, ShieldCheck } from "lucide-react";
+import { memo } from "react";
 import {
   DOMAIN_LABELS,
   formatSourceLabel,
@@ -14,7 +15,7 @@ interface VerificationBannerProps {
   onToggleAcknowledgeConflicts: (val: boolean) => void;
 }
 
-export function VerificationBanner({
+export const VerificationBanner = memo(function VerificationBanner({
   result,
   conflictsAcknowledged,
   onToggleAcknowledgeConflicts,
@@ -148,4 +149,4 @@ export function VerificationBanner({
       )}
     </section>
   );
-}
+});

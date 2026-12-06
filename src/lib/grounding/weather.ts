@@ -1,3 +1,5 @@
+import { TtlCache } from "../cache";
+import { fetchJsonWithTimeout } from "../http";
 import { WeatherTelemetry } from "../schemas";
 
 const WMO_WEATHER_CODES: Record<number, string> = {
@@ -24,10 +26,60 @@ const WMO_WEATHER_CODES: Record<number, string> = {
   99: "Thunderstorm with heavy hail",
 };
 
+interface OpenMeteoResponse {
+  current?: {
+    time?: string;
+    temperature_2m?: number;
+    precipitation?: number;
+    weather_code?: number;
+    wind_speed_10m?: number;
+    wind_gusts_10m?: number;
+  };
+}
+
+const weatherCache = new TtlCache<WeatherTelemetry>({
+  ttlMs: 5 * 60 * 1000,
+  maxEntries: 200,
+});
+
+function computeSevereWeatherFlags(
+  temperatureC: number,
+  precipitationMm: number,
+  windKmh: number,
+  windGustKmh: number | null,
+  weatherCode: number
+): string[] {
+  const flags: string[] = [];
+  if (precipitationMm >= 10) {
+    flags.push(`Heavy active precipitation (${precipitationMm} mm/h) — flash flood risk`);
+  } else if (precipitationMm >= 2) {
+    flags.push(`Active rainfall (${precipitationMm} mm/h) — slick roads / visibility hazard`);
+  }
+  const peakWind = windGustKmh ?? windKmh;
+  if (peakWind >= 60) {
+    flags.push(`Severe wind gusts (${peakWind} km/h) — downed wire/tree risk`);
+  } else if (windKmh >= 35) {
+    flags.push(`High sustained winds (${windKmh} km/h)`);
+  }
+  if (weatherCode >= 95) {
+    flags.push("Thunderstorm / lightning activity detected");
+  }
+  if (temperatureC >= 40) {
+    flags.push(`Extreme heat (${temperatureC}°C) — heatstroke risk`);
+  }
+  return flags;
+}
+
 export async function fetchLiveWeather(
   latitude: number,
   longitude: number
 ): Promise<{ weather: WeatherTelemetry | null; warning: string | null }> {
+  const cacheKey = `${latitude.toFixed(2)},${longitude.toFixed(2)}`;
+  const cached = weatherCache.get(cacheKey);
+  if (cached) {
+    return { weather: cached, warning: null };
+  }
+
   const url = new URL("https://api.open-meteo.com/v1/forecast");
   url.searchParams.set("latitude", latitude.toFixed(4));
   url.searchParams.set("longitude", longitude.toFixed(4));
@@ -37,86 +89,41 @@ export async function fetchLiveWeather(
   );
   url.searchParams.set("timezone", "auto");
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4500);
-    const res = await fetch(url.toString(), {
-      signal: controller.signal,
-      cache: "no-store",
-    });
-    clearTimeout(timer);
-
-    if (!res.ok) {
-      return {
-        weather: null,
-        warning: `Open-Meteo weather query returned HTTP ${res.status}.`,
-      };
-    }
-
-    const data = (await res.json()) as {
-      current?: {
-        time?: string;
-        temperature_2m?: number;
-        precipitation?: number;
-        weather_code?: number;
-        wind_speed_10m?: number;
-        wind_gusts_10m?: number;
-      };
-    };
-
-    if (!data.current) {
-      return {
-        weather: null,
-        warning: "Open-Meteo response missing current weather block.",
-      };
-    }
-
-    const temperatureC = Number(data.current.temperature_2m ?? 0);
-    const precipitationMm = Number(data.current.precipitation ?? 0);
-    const windKmh = Number(data.current.wind_speed_10m ?? 0);
-    const windGustKmh =
-      data.current.wind_gusts_10m !== undefined
-        ? Number(data.current.wind_gusts_10m)
-        : null;
-    const weatherCode = Number(data.current.weather_code ?? 0);
-    const conditionLabel = WMO_WEATHER_CODES[weatherCode] ?? `Weather code ${weatherCode}`;
-
-    const severeWeatherFlags: string[] = [];
-    if (precipitationMm >= 10) {
-      severeWeatherFlags.push(`Heavy active precipitation (${precipitationMm} mm/h) — flash flood risk`);
-    } else if (precipitationMm >= 2) {
-      severeWeatherFlags.push(`Active rainfall (${precipitationMm} mm/h) — slick roads / visibility hazard`);
-    }
-    if ((windGustKmh ?? windKmh) >= 60) {
-      severeWeatherFlags.push(`Severe wind gusts (${windGustKmh ?? windKmh} km/h) — downed wire/tree risk`);
-    } else if (windKmh >= 35) {
-      severeWeatherFlags.push(`High sustained winds (${windKmh} km/h)`);
-    }
-    if (weatherCode >= 95) {
-      severeWeatherFlags.push("Thunderstorm / lightning activity detected");
-    }
-    if (temperatureC >= 40) {
-      severeWeatherFlags.push(`Extreme heat (${temperatureC}°C) — heatstroke risk`);
-    }
-
-    return {
-      weather: {
-        temperatureC,
-        precipitationMm,
-        windKmh,
-        windGustKmh,
-        weatherCode,
-        conditionLabel,
-        severeWeatherFlags,
-        observedAt: data.current.time ?? new Date().toISOString(),
-        source: "Open-Meteo",
-      },
-      warning: null,
-    };
-  } catch (err) {
-    return {
-      weather: null,
-      warning: `Live weather lookup unavailable (${err instanceof Error ? err.message : "network error"}).`,
-    };
+  const res = await fetchJsonWithTimeout<OpenMeteoResponse>(url.toString(), {}, 4000);
+  if (!res.ok) {
+    return { weather: null, warning: `Live weather lookup unavailable (${res.error}).` };
   }
+
+  const current = res.data.current;
+  if (!current) {
+    return { weather: null, warning: "Open-Meteo response missing current weather block." };
+  }
+
+  const temperatureC = Number(current.temperature_2m ?? 0);
+  const precipitationMm = Number(current.precipitation ?? 0);
+  const windKmh = Number(current.wind_speed_10m ?? 0);
+  const windGustKmh =
+    current.wind_gusts_10m !== undefined ? Number(current.wind_gusts_10m) : null;
+  const weatherCode = Number(current.weather_code ?? 0);
+
+  const weather: WeatherTelemetry = {
+    temperatureC,
+    precipitationMm,
+    windKmh,
+    windGustKmh,
+    weatherCode,
+    conditionLabel: WMO_WEATHER_CODES[weatherCode] ?? `Weather code ${weatherCode}`,
+    severeWeatherFlags: computeSevereWeatherFlags(
+      temperatureC,
+      precipitationMm,
+      windKmh,
+      windGustKmh,
+      weatherCode
+    ),
+    observedAt: current.time ?? new Date().toISOString(),
+    source: "Open-Meteo",
+  };
+
+  weatherCache.set(cacheKey, weather);
+  return { weather, warning: null };
 }

@@ -4,8 +4,9 @@ import { TriageExtraction, TriageExtractionSchema } from "../schemas";
 export interface MultimodalAttachment {
   name: string;
   mimeType: string;
-  base64Data: string;
   kind: "image" | "audio" | "document";
+  base64Data?: string;
+  textContent?: string;
 }
 
 const GEMINI_RESPONSE_SCHEMA: Schema = {
@@ -180,15 +181,23 @@ export async function runGeminiExtraction(params: {
 
   for (const att of params.attachments) {
     const prefix = att.kind === "audio" ? "audio" : att.kind === "image" ? "image" : "doc";
-    parts.push({
-      text: `[SOURCE: ${prefix}:${att.name}] Attached ${att.kind} (${att.mimeType}):`,
-    });
-    parts.push({
-      inlineData: {
-        mimeType: att.mimeType,
-        data: att.base64Data,
-      },
-    });
+    if (att.textContent !== undefined) {
+      parts.push({
+        text: `[SOURCE: ${prefix}:${att.name}]\n${att.textContent}`,
+      });
+      continue;
+    }
+    if (att.base64Data) {
+      parts.push({
+        text: `[SOURCE: ${prefix}:${att.name}] Attached ${att.kind} (${att.mimeType}):`,
+      });
+      parts.push({
+        inlineData: {
+          mimeType: att.mimeType,
+          data: att.base64Data,
+        },
+      });
+    }
   }
 
   if (parts.length === 0) {

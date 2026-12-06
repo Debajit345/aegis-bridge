@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { formatSourceLabel, VERIFICATION_STATUS_META } from "@/lib/presentation";
 import { VerifiedFact } from "@/lib/schemas";
 
@@ -10,7 +10,10 @@ interface EvidenceDrawerProps {
   warnings: string[];
 }
 
-export function EvidenceDrawer({ facts, warnings }: EvidenceDrawerProps) {
+export const EvidenceDrawer = memo(function EvidenceDrawer({
+  facts,
+  warnings,
+}: EvidenceDrawerProps) {
   const [expanded, setExpanded] = useState(false);
 
   return (
@@ -68,4 +71,4 @@ export function EvidenceDrawer({ facts, warnings }: EvidenceDrawerProps) {
       )}
     </section>
   );
-}
+});
